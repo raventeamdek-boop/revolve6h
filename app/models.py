@@ -20,6 +20,7 @@ class User(UserMixin, db.Model):
     password_hash = db.Column(db.String(255), nullable=False)
     email = db.Column(db.String(120), nullable=True)
     discord_tag = db.Column(db.String(80), nullable=True)
+    discord_id = db.Column(db.String(80), unique=True, nullable=True)
     created_at = db.Column(db.DateTime, default=db.func.now())
 
     edges_added = db.Column(db.Integer, default=0)

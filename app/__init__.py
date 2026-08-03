@@ -50,9 +50,15 @@ def ensure_schema(app: Flask) -> None:
     """Поддерживает совместимость со старой SQLite-базой после обновления модели."""
     with app.app_context():
         inspector = inspect(db.engine)
-        if "edge" not in inspector.get_table_names():
-            return
-        columns = {column["name"] for column in inspector.get_columns("edge")}
-        if "avatar_url" not in columns:
-            db.session.execute(db.text("ALTER TABLE edge ADD COLUMN avatar_url VARCHAR(255)"))
-            db.session.commit()
+
+        if "edge" in inspector.get_table_names():
+            columns = {column["name"] for column in inspector.get_columns("edge")}
+            if "avatar_url" not in columns:
+                db.session.execute(db.text("ALTER TABLE edge ADD COLUMN avatar_url VARCHAR(255)"))
+                db.session.commit()
+
+        if "user" in inspector.get_table_names():
+            columns = {column["name"] for column in inspector.get_columns("user")}
+            if "discord_id" not in columns:
+                db.session.execute(db.text("ALTER TABLE user ADD COLUMN discord_id VARCHAR(80)"))
+                db.session.commit()

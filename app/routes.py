@@ -2,11 +2,15 @@ import csv
 import io
 import math
 import os
+import secrets
+import urllib.parse
 from collections import defaultdict, deque
 from typing import List, Tuple
 
-from flask import Blueprint, current_app, flash, redirect, render_template, request, send_from_directory, url_for
+import requests
+from flask import Blueprint, current_app, flash, redirect, render_template, request, send_from_directory, session, url_for, jsonify, abort
 from flask_login import login_required, login_user, logout_user, current_user
+from sqlalchemy import or_
 from werkzeug.utils import secure_filename
 from werkzeug.datastructures import FileStorage
 
@@ -84,6 +88,150 @@ def profile():
         if user_edges >= threshold:
             achievements.append(f"{threshold} связей")
     return render_template("profile.html", user_edges=user_edges, level=level, achievements=achievements)
+
+
+@bp.route("/discord_connect")
+@login_required
+def discord_connect():
+    client_id = os.getenv("DISCORD_CLIENT_ID")
+    redirect_uri = os.getenv("DISCORD_REDIRECT_URI") or url_for("main.discord_callback", _external=True)
+    if not client_id:
+        flash("Discord OAuth не настроен. Проверьте переменные окружения.")
+        return redirect(url_for("main.profile"))
+
+    state = secrets.token_urlsafe(16)
+    session["discord_oauth_state"] = state
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "identify",
+        "state": state,
+        "prompt": "consent",
+    }
+    auth_url = f"https://discord.com/api/oauth2/authorize?{urllib.parse.urlencode(params)}"
+    return redirect(auth_url)
+
+
+@bp.route("/discord_callback")
+@login_required
+def discord_callback():
+    error = request.args.get("error")
+    if error:
+        flash(f"Discord OAuth error: {error}")
+        return redirect(url_for("main.profile"))
+
+    state = request.args.get("state")
+    if not state or state != session.pop("discord_oauth_state", None):
+        flash("Discord OAuth state mismatch. Попробуйте снова.")
+        return redirect(url_for("main.profile"))
+
+    code = request.args.get("code")
+    if not code:
+        flash("Discord OAuth не вернул код авторизации.")
+        return redirect(url_for("main.profile"))
+
+    client_id = os.getenv("DISCORD_CLIENT_ID")
+    client_secret = os.getenv("DISCORD_CLIENT_SECRET")
+    redirect_uri = os.getenv("DISCORD_REDIRECT_URI") or url_for("main.discord_callback", _external=True)
+    if not client_id or not client_secret:
+        flash("Discord OAuth не настроен. Проверьте DISCORD_CLIENT_ID и DISCORD_CLIENT_SECRET.")
+        return redirect(url_for("main.profile"))
+
+    token_resp = requests.post(
+        "https://discord.com/api/oauth2/token",
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "scope": "identify",
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    token_data = token_resp.json()
+    access_token = token_data.get("access_token")
+    if not access_token:
+        flash("Не удалось получить Discord токен.")
+        return redirect(url_for("main.profile"))
+
+    user_resp = requests.get(
+        "https://discord.com/api/users/@me",
+        headers={"Authorization": f"Bearer {access_token}"},
+    ).json()
+    discord_id = user_resp.get("id")
+    discord_tag = f"{user_resp.get('username', '')}#{user_resp.get('discriminator', '')}" if discord_id else None
+    if not discord_id:
+        flash("Не удалось получить Discord данные пользователя.")
+        return redirect(url_for("main.profile"))
+
+    existing = User.query.filter(User.discord_id == discord_id, User.id != current_user.id).first()
+    if existing:
+        flash("Этот Discord уже привязан к другому аккаунту.")
+        return redirect(url_for("main.profile"))
+
+    current_user.discord_id = discord_id
+    current_user.discord_tag = discord_tag
+    db.session.commit()
+    flash("Discord успешно привязан к аккаунту.")
+    return redirect(url_for("main.profile"))
+
+
+@bp.route("/discord_disconnect", methods=["POST"])
+@login_required
+def discord_disconnect():
+    current_user.discord_id = None
+    current_user.discord_tag = None
+    db.session.commit()
+    flash("Discord отвязан.")
+    return redirect(url_for("main.profile"))
+
+
+@bp.route("/api/voice-edge", methods=["POST"])
+def api_voice_edge():
+    api_key = request.headers.get("X-API-KEY")
+    if api_key != os.getenv("VOICE_EDGE_API_KEY"):
+        abort(401)
+
+    data = request.get_json(silent=True) or {}
+    discord_id1 = data.get("discord_id1")
+    discord_id2 = data.get("discord_id2")
+    duration_seconds = data.get("duration_seconds", 0)
+
+    if not discord_id1 or not discord_id2:
+        return jsonify({"error": "discord_id1 и discord_id2 обязательны"}), 400
+    if duration_seconds < 60:
+        return jsonify({"error": "Связь учитывается только после 60 секунд совместного времени"}), 400
+
+    user1 = User.query.filter_by(discord_id=discord_id1).first()
+    user2 = User.query.filter_by(discord_id=discord_id2).first()
+    if not user1 or not user2:
+        return jsonify({"error": "Оба пользователя должны быть привязаны к Discord"}), 404
+    if user1.id == user2.id:
+        return jsonify({"error": "Нельзя создать связь с собой"}), 400
+
+    nick1, nick2 = sorted([user1.username, user2.username])
+    existing = Edge.query.filter(
+        or_(
+            (Edge.nick1 == nick1) & (Edge.nick2 == nick2),
+            (Edge.nick1 == nick2) & (Edge.nick2 == nick1),
+        ),
+        Edge.role == "discord_voice",
+    ).first()
+    if existing:
+        return jsonify({"message": "Связь уже существует"}), 200
+
+    edge = Edge(
+        nick1=nick1,
+        nick2=nick2,
+        role="discord_voice",
+        user_id=user1.id,
+        is_transitive=False,
+    )
+    db.session.add(edge)
+    db.session.commit()
+    return jsonify({"message": "Связь создана"}), 201
 
 
 @bp.route("/add_edge", methods=["GET", "POST"])
